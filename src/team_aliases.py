@@ -14,6 +14,7 @@ TEAM_NAME_ALIASES = {
     "Lavezzi‘s verschwörung": "Lavezzi's Verschwörung",
     "Lavezzis Erben": "Lavezzi's Erben",
     "Lavezzis Errben": "Lavezzi's Erben",
+    "Laveziss Erben": "Lavezzi's Erben",
 
     # Turboschnecken with soft hyphen (appears in some Excel files)
     "Turbo­schnecken": "Turboschnecken",
@@ -61,5 +62,9 @@ TEAM_NAME_ALIASES = {
 
     "Bastards": "Glorious Bastards",
 
-    "FFW - Freune feiern und wissen": "FFW - Freunde Feiern und Wissen"
+    "FFW - Freune feiern und wissen": "FFW - Freunde Feiern und Wissen",
+
+    "Stahlstadt m&m's*": "Stahlstadt m&m's",
+
+    "Genussspechte*": "Genussspechte"
 }
