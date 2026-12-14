@@ -75,6 +75,7 @@ async function download(path, params, button) {
 // needs: which filter controls are relevant for the report
 const REPORTS = {
   standings: { group: "Meisterschaft", label: "Tabelle", desc: "Aktueller Meisterschaftsstand aller Teams", needs: ["year"] },
+  finale: { group: "Meisterschaft", label: "Finale", desc: "Ergebnis des Jahresfinales mit Bonuspunkten", needs: ["year"] },
   "standing-progress": { group: "Meisterschaft", label: "Saisonverlauf", desc: "Entwicklung der Meisterschaftspunkte von Event zu Event", needs: ["year", "top"], exports: [{ label: "PDF-Diagramm", kind: "standing-progress-pdf" }] },
   leaders: { group: "Meisterschaft", label: "Kategorien", desc: "Die besten Teams je Kategorie sowie bei Punkten, Schnitt und Bonus", needs: ["year", "min_events"] },
   consistency: { group: "Meisterschaft", label: "Konstanz", desc: "Wie konstant die Teams über die Events hinweg spielen", needs: ["year", "min_events"] },
@@ -297,7 +298,7 @@ const RENDERERS = {
       ]),
       table("Rundenthemen", [colText("puzzle_category", "Puzzle-Kategorie"), colText("puzzle_solution", "Puzzle-Lösung"), colText("image_round_topic", "Bilderrunde-Thema"), colText("surprise_round_topic", "Überraschungsrunden-Thema")], [d.event]),
       chart("Top 15 – Gesamtpunkte", "bar", { labels: top.map((t) => t.team_name), datasets: [dataset("Gesamt", top.map((t) => t.total), 0, { backgroundColor: barColors(top.map((t) => t.team_name)) }), dataset("davon Puzzle", top.map((t) => t.puzzle_points), 2)] }, { indexAxis: "y" }, { height: Math.max(340, top.length * 30) }),
-      table("Ergebnis", [colNum("team_rank", "Rang", 0), colText("team_name", "Team"), colNum("total", "Punkte", 0), colNum("puzzle_points", "Puzzle", 0), colText("bonus_round", "Bonusrunde")], teams),
+      table("Ergebnis", [colNum("team_rank", "Rang", 0), colText("team_name", "Team"), ...(d.event.is_finale ? [colNum("game_points", "Spielpunkte", 0), colNum("finale_bonus", "Finale-Bonus", 0)] : []), colNum("total", "Punkte", 0), colNum("puzzle_points", "Puzzle", 0), colText("bonus_round", "Bonusrunde")], teams),
     ];
   },
 
@@ -333,6 +334,32 @@ const RENDERERS = {
     ];
   },
 
+  finale(d) {
+    return d.events.flatMap((result) => [
+      kpis([1, 2, 3].map((rank) => {
+        const teams = result.teams.filter((team, i) => (team.team_rank ?? i + 1) === rank);
+        return {
+          label: `${rank}. Platz`,
+          value: teams.map((team) => team.team_name).join(" · ") || "–",
+          sub: teams.length === 1 && teams[0].total != null ? `${num(teams[0].total)} Punkte` : "",
+        };
+      })),
+      table(
+        `Finale am ${result.event.event_date}`,
+        [colNum("team_rank", "Rang", 0), colText("team_name", "Team"), colNum("game_points", "Spielpunkte", 0), colNum("finale_bonus", "Finale-Bonus", 0), colNum("total", "Gesamtpunkte", 0)],
+        result.teams,
+      ),
+      table(
+        "Punkte pro Kategorie (inkl. Bonusrunde)",
+        [colNum("team_rank", "Rang", 0), colText("team_name", "Team"), ...result.categories.map((name, i) => colNum(`category_${i}`, name, 0))],
+        result.teams.map((team) => ({
+          ...team,
+          ...Object.fromEntries(result.categories.map((name, i) => [`category_${i}`, team.category_points[name] ?? null])),
+        })),
+      ),
+    ]);
+  },
+
   "standing-progress"(d) {
     return [
       kpis([{ label: "Events", value: d.events.length }, { label: "Spitzenreiter", value: d.teams[0]?.team_name ?? "–", sub: d.teams[0] ? `${d.teams[0].final_points} Punkte` : "" }]),
@@ -358,12 +385,23 @@ const RENDERERS = {
     const ev = d.events;
     const best = ev.reduce((b, e) => (b === null || e.position < b.position ? e : b), null);
     const avg = ev.reduce((s, e) => s + e.total_points, 0) / (ev.length || 1);
+    const placementKpi = (label, placement, championship = false) => ({
+      label,
+      value: placement ? `${placement.rank}. Platz` : "–",
+      sub: placement ? placement.years.map((year) => championship && year === new Date().getFullYear() && !hasFinale(year) ? `${year} (aktueller Stand)` : year).join(", ") : "",
+    });
     return [
       kpis([
         { label: "Teilnahmen", value: ev.length },
         { label: "Beste Platzierung", value: best ? best.position : "–", sub: best ? labelOf(best) : "" },
         { label: "Ø Punkte", value: num(avg, 2) },
         { label: "Ø Prozent", value: `${num(ev.reduce((s, e) => s + e.percentage, 0) / (ev.length || 1))} %` },
+        placementKpi("Beste Meisterschaftsplatzierung", d.best_championship_placement, true),
+        { label: "Finalteilnahmen", value: d.finale_participations },
+        placementKpi("Beste Finaleplatzierung", d.best_finale_placement),
+        { label: "Finale: 1. Platz", value: `${d.finale_podium.first}x` },
+        { label: "Finale: 2. Platz", value: `${d.finale_podium.second}x` },
+        { label: "Finale: 3. Platz", value: `${d.finale_podium.third}x` },
       ]),
       chart("Platzierung je Event (niedriger = besser)", "line", { labels: ev.map(labelOf), datasets: [lineSet("Platz", ev.map((e) => e.position), 0, { fill: true })] }, { scales: { y: { reverse: true, beginAtZero: false, min: 1, max: Math.max(30, ...ev.map((e) => e.position || 0)) } }, plugins: { legend: { display: false } } }, { half: true }),
       chart("Punkte je Event", "bar", { labels: ev.map(labelOf), datasets: [dataset("Punkte", ev.map((e) => e.total_points), 2)] }, { scales: { y: { beginAtZero: false, min: Math.min(30, Math.floor(Math.min(...ev.map((e) => e.total_points).filter((v) => v != null)) / 10) * 10), max: 71, ticks: { stepSize: 10, includeBounds: false } } }, plugins: { legend: { display: false } } }, { half: true }),
@@ -556,7 +594,8 @@ function buildNav() {
   GROUPS.forEach((g) => {
     html += `<div class="nav-group">${g}</div>`;
     Object.entries(REPORTS).filter(([, r]) => r.group === g).forEach(([key, r]) => {
-      html += `<button class="nav-item" data-view="${esc(key)}">${esc(r.label)}</button>`;
+      const disabled = key === "finale" && !hasFinale();
+      html += `<button class="nav-item" data-view="${esc(key)}"${disabled ? ' disabled title="Kein Finale für dieses Jahr importiert"' : ""}>${esc(r.label)}</button>`;
     });
   });
   if (isAdmin()) html += `<div class="nav-group">Verwaltung</div>
@@ -567,8 +606,13 @@ function buildNav() {
   nav.querySelectorAll(".nav-item").forEach((b) => b.addEventListener("click", () => { navigate(b.dataset.view); $("#sidebar").classList.remove("open"); }));
 }
 
+function hasFinale(year = state.params.year) {
+  return state.meta.events.some((event) => event.is_finale && event.event_date.startsWith(`${year}-`));
+}
+
 function navigate(view) {
   if (ADMIN_VIEWS.includes(view) && !isAdmin()) view = "standings";
+  if (view === "finale" && !hasFinale()) view = "standings";
   state.view = view;
   location.hash = encodeURIComponent(view);
   document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
@@ -604,6 +648,9 @@ function renderGlobalFilters(def) {
     p.year = e.target.value;
     saveParams();
     await loadTeams();
+    buildNav();
+    if (state.view === "finale" && !hasFinale()) return navigate("standings");
+    document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.view === state.view));
     renderGlobalFilters(def);
     loadReport();
   });
@@ -750,6 +797,8 @@ async function refreshMeta() {
   state.meta = await api("/api/meta");
   $("#db-label").textContent = state.meta.db_path;
   await loadTeams();
+  buildNav();
+  document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.view === state.view));
 }
 
 function renderImport() {
@@ -757,7 +806,7 @@ function renderImport() {
   $("#content").innerHTML = `
     <div class="card half">
       <h2>Quiz-Datei importieren</h2>
-      <div class="dropzone" id="dz-file"><p>Excel-Datei hierher ziehen<br><span class="muted">Dateiname: <code>YYYYMMDD_Ort.xlsx</code></span></p>
+      <div class="dropzone" id="dz-file"><p>Excel-Datei hierher ziehen<br><span class="muted">Dateiname: <code>YYYYMMDD_Ort.xlsx</code> oder <code>YYYYMMDD_Finale.xlsx</code></span></p>
         <input type="file" id="file-in" accept=".xlsx,.xlsm,.xltx,.xltm" multiple></div>
     </div>
     <div class="card half">

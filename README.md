@@ -75,6 +75,17 @@ Import one quiz file:
 python src/import_quiz_results.py path/to/result.xlsx --db data/quiz_results.db
 ```
 
+For a yearly final, use the filename `YYYYMMDD_Finale.xlsx`. A suffix such as
+`+3`, `+2` or `+1` on a team name is recorded as the finale bonus; the Excel
+`Gesamt` column must already include that bonus. Finales do not award
+championship points. The championship's Finale tab shows the result for the
+selected year, including a table of each team's category scores (including
+bonus-round points). The team overview counts finale participations and podium
+finishes across all imported years.
+The team overview also shows the best championship and finale placements
+across all imported years; the current championship year uses its current
+standings and is labelled accordingly until a finale for that year is imported.
+
 Import all quiz files from a folder:
 
 ```bash

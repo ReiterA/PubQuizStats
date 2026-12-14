@@ -6,6 +6,7 @@ from datetime import date, datetime, timezone
 
 from openpyxl import load_workbook
 
+from finale import is_finale, split_finale_team_name
 from round_config import ROUND_NAMES
 
 DB_PATH_DEFAULT = os.path.join("data", "quiz_results.db")
@@ -144,6 +145,8 @@ def create_schema(conn):
         columns = [row[1] for row in conn.execute("PRAGMA table_info(quiz_teams)").fetchall()]
     if "bonus_round" not in columns:
         conn.execute("ALTER TABLE quiz_teams ADD COLUMN bonus_round TEXT")
+    if "finale_bonus" not in columns:
+        conn.execute("ALTER TABLE quiz_teams ADD COLUMN finale_bonus INTEGER NOT NULL DEFAULT 0")
 
     conn.execute(
         """
@@ -304,6 +307,10 @@ def read_quiz_sheet(excel_path):
 def import_quiz_file(excel_path, db_path=DB_PATH_DEFAULT):
     event_date, location = parse_event_from_filename(excel_path)
     teams = read_quiz_sheet(excel_path)
+    for team in teams:
+        team["finale_bonus"] = 0
+        if is_finale(excel_path):
+            team["team_name"], team["finale_bonus"] = split_finale_team_name(team["team_name"])
 
     os.makedirs(os.path.dirname(db_path), exist_ok=True)
     conn = sqlite3.connect(db_path)
@@ -356,7 +363,7 @@ def import_quiz_file(excel_path, db_path=DB_PATH_DEFAULT):
 
     for team in teams:
         cur.execute(
-            "INSERT INTO quiz_teams (event_id, team_rank, team_name, puzzle_points, total, bonus_round) VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO quiz_teams (event_id, team_rank, team_name, puzzle_points, total, bonus_round, finale_bonus) VALUES (?, ?, ?, ?, ?, ?, ?)",
             (
                 event_id,
                 team["team_rank"],
@@ -364,6 +371,7 @@ def import_quiz_file(excel_path, db_path=DB_PATH_DEFAULT):
                 team["puzzle_points"],
                 team["total"],
                 team["bonus_round"],
+                team["finale_bonus"],
             ),
         )
         team_id = cur.lastrowid

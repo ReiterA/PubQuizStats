@@ -2,11 +2,13 @@ import argparse
 import math
 import os
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from xml.sax.saxutils import escape
 from typing import Dict, List, Optional
 
 from championship_config import CHAMPIONSHIP_POINTS_BY_POSITION
+from finale import is_finale, split_finale_team_name
 from round_config import CATEGORY_NAMES, CATEGORY_ORDER, PUZZLE_NAME, ROUND_NAMES
 from team_aliases import TEAM_NAME_ALIASES
 
@@ -119,6 +121,7 @@ def get_event_list(db_path: str = DB_PATH_DEFAULT) -> List[Dict]:
                 e.id,
                 e.event_date,
                 e.location,
+                e.source_file,
                 COUNT(t.id) AS team_count,
                 (
                     SELECT team_name
@@ -140,7 +143,7 @@ def get_event_list(db_path: str = DB_PATH_DEFAULT) -> List[Dict]:
             ORDER BY e.event_date, e.location
             """
         )
-        return [dict(row) for row in cursor.fetchall()]
+        return [{**dict(row), "is_finale": is_finale(row["source_file"])} for row in cursor.fetchall()]
 
 
 def _resolve_event_id(
@@ -213,9 +216,11 @@ def get_event_result(
         if event is None:
             raise ValueError(f"No event found with id={resolved_event_id}")
 
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(quiz_teams)")}
+        bonus_column = "finale_bonus" if "finale_bonus" in columns else "0 AS finale_bonus"
         teams = conn.execute(
-            """
-            SELECT team_rank, team_name, total, puzzle_points, bonus_round
+            f"""
+            SELECT id, team_rank, team_name, total, puzzle_points, bonus_round, {bonus_column}
             FROM quiz_teams
             WHERE event_id = ?
             ORDER BY COALESCE(team_rank, 9999), total DESC, puzzle_points DESC, team_name ASC
@@ -223,10 +228,143 @@ def get_event_result(
             (resolved_event_id,),
         ).fetchall()
 
+        event_data = dict(event)
+        event_data["is_finale"] = is_finale(event["source_file"])
+        team_data = []
+        for row in teams:
+            team = dict(row)
+            team_id = team.pop("id")
+            if event_data["is_finale"]:
+                team["team_id"] = team_id
+                team["team_name"], legacy_bonus = split_finale_team_name(team["team_name"])
+                team["finale_bonus"] = team["finale_bonus"] or legacy_bonus
+                team["game_points"] = (
+                    team["total"] - team["finale_bonus"] if team["total"] is not None else None
+                )
+            else:
+                team.pop("finale_bonus")
+            team_data.append(team)
         return {
-            "event": dict(event),
-            "teams": [dict(row) for row in teams],
+            "event": event_data,
+            "teams": team_data,
         }
+
+
+def get_finale_results(year: int, db_path: str = DB_PATH_DEFAULT) -> Dict:
+    events = [
+        get_event_result(db_path=db_path, event_id=event["id"])
+        for event in get_event_list(db_path)
+        if event["is_finale"] and event["event_date"].startswith(f"{year:04d}-")
+    ]
+    with closing(_connect(db_path)) as conn:
+        for result in events:
+            scores = {team["team_id"]: {} for team in result["teams"]}
+            for row in conn.execute(
+                """SELECT ts.team_id, ts.round_name, ts.points
+                   FROM team_scores ts JOIN quiz_teams t ON t.id = ts.team_id
+                   WHERE t.event_id = ?""",
+                (result["event"]["id"],),
+            ):
+                scores[row["team_id"]][row["round_name"]] = row["points"]
+            extra_rounds = {
+                name for team_scores in scores.values()
+                for name in team_scores if name not in CATEGORY_ORDER
+            }
+            result["categories"] = list(CATEGORY_NAMES) + sorted(extra_rounds)
+            for team in result["teams"]:
+                team["category_points"] = {
+                    PUZZLE_NAME: team["puzzle_points"],
+                    **scores[team["team_id"]],
+                }
+    return {"year": year, "events": events}
+
+
+def _best_placement(placements: List[tuple[int, int]]) -> Optional[Dict]:
+    if not placements:
+        return None
+    best_rank = min(rank for rank, _ in placements)
+    return {
+        "rank": best_rank,
+        "years": sorted({year for rank, year in placements if rank == best_rank}),
+    }
+
+
+def get_team_finale_stats(team_name: str, db_path: str = DB_PATH_DEFAULT) -> Dict:
+    canonical_team = _canonical_team_name(team_name).casefold()
+    counts = {"first": 0, "second": 0, "third": 0}
+    rank_keys = {1: "first", 2: "second", 3: "third"}
+    with closing(_connect(db_path)) as conn:
+        rows = conn.execute(
+            """SELECT e.id AS event_id, e.event_date, e.source_file, t.team_name, t.team_rank
+               FROM quiz_events e JOIN quiz_teams t ON t.event_id = e.id
+               ORDER BY e.id, COALESCE(t.team_rank, 9999), t.total DESC,
+                        t.puzzle_points DESC, t.team_name ASC"""
+        )
+        current_event = None
+        position = 0
+        best_positions = {}
+        for row in rows:
+            if not is_finale(row["source_file"]):
+                continue
+            if row["event_id"] != current_event:
+                current_event, position = row["event_id"], 0
+            position += 1
+            name, _ = split_finale_team_name(row["team_name"])
+            if _canonical_team_name(name).casefold() != canonical_team:
+                continue
+            rank = row["team_rank"] if row["team_rank"] is not None else position
+            previous = best_positions.get(current_event)
+            if previous is None or rank < previous[0]:
+                best_positions[current_event] = (rank, int(row["event_date"][:4]))
+        for rank, _ in best_positions.values():
+            if rank in rank_keys:
+                counts[rank_keys[rank]] += 1
+    return {
+        "participations": len(best_positions),
+        "podium": counts,
+        "best": _best_placement(list(best_positions.values())),
+    }
+
+
+def get_finale_podium(team_name: str, db_path: str = DB_PATH_DEFAULT) -> Dict:
+    return get_team_finale_stats(team_name, db_path)["podium"]
+
+
+def get_best_championship_placement(team_name: str, db_path: str = DB_PATH_DEFAULT) -> Optional[Dict]:
+    canonical_team = _canonical_team_name(team_name).casefold()
+    with closing(_connect(db_path)) as conn:
+        years = [
+            int(row["year"])
+            for row in conn.execute(
+                "SELECT DISTINCT substr(event_date, 1, 4) AS year FROM quiz_events ORDER BY year"
+            )
+        ]
+    placements = []
+    for year in years:
+        standings = get_championship_standings(year, db_path)["standings"]
+        for rank, team in enumerate(standings, start=1):
+            if _canonical_team_name(team["team_name"]).casefold() == canonical_team:
+                placements.append((rank, year))
+                break
+    return _best_placement(placements)
+
+
+def get_year_team_names(year: int, db_path: str = DB_PATH_DEFAULT) -> List[str]:
+    with closing(_connect(db_path)) as conn:
+        rows = conn.execute(
+            """SELECT DISTINCT t.team_name, e.source_file
+               FROM quiz_teams t JOIN quiz_events e ON e.id = t.event_id
+               WHERE e.event_date LIKE ?""",
+            (f"{year:04d}-%",),
+        ).fetchall()
+    names = {
+        _canonical_team_name(
+            split_finale_team_name(row["team_name"])[0]
+            if is_finale(row["source_file"]) else row["team_name"]
+        )
+        for row in rows
+    }
+    return sorted(names, key=str.casefold)
 
 
 IMAGE_ROUND_NAME = ROUND_NAMES[7]
@@ -253,14 +391,19 @@ def get_event_progress_report(
     )
     with _connect(db_path) as conn:
         event = conn.execute(
-            "SELECT id, event_date, location FROM quiz_events WHERE id = ?", (resolved_event_id,)
+            "SELECT id, event_date, location, source_file FROM quiz_events WHERE id = ?", (resolved_event_id,)
         ).fetchone()
         if event is None:
             raise ValueError(f"No event found with id={resolved_event_id}")
         rounds = _event_round_order(event["location"])
+        finale_event = is_finale(event["source_file"])
+        if finale_event:
+            rounds.insert(0, "Finale-Bonus")
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(quiz_teams)")}
+        bonus_column = "finale_bonus" if "finale_bonus" in columns else "0 AS finale_bonus"
         teams = conn.execute(
-            """
-            SELECT id, team_name, team_rank, total, puzzle_points
+            f"""
+            SELECT id, team_name, team_rank, total, puzzle_points, {bonus_column}
             FROM quiz_teams
             WHERE event_id = ?
             ORDER BY COALESCE(team_rank, 9999), total DESC, puzzle_points DESC, team_name ASC
@@ -270,6 +413,10 @@ def get_event_progress_report(
         result = []
         for team in teams:
             points = {PUZZLE_NAME: team["puzzle_points"] or 0}
+            team_name = team["team_name"]
+            if finale_event:
+                team_name, legacy_bonus = split_finale_team_name(team_name)
+                points["Finale-Bonus"] = team["finale_bonus"] or legacy_bonus
             for row in conn.execute(
                 "SELECT round_name, points FROM team_scores WHERE team_id = ?", (team["id"],)
             ):
@@ -281,7 +428,7 @@ def get_event_progress_report(
                 cumulative.append(running)
             result.append(
                 {
-                    "team_name": team["team_name"],
+                    "team_name": team_name,
                     "team_rank": team["team_rank"],
                     "total": team["total"],
                     "round_points": round_points,
@@ -297,7 +444,7 @@ def get_championship_standings(year: int, db_path: str = DB_PATH_DEFAULT) -> Dic
     with _connect(db_path) as conn:
         events = conn.execute(
             """
-            SELECT id, event_date, location
+            SELECT id, event_date, location, source_file
             FROM quiz_events
             WHERE event_date LIKE ?
             ORDER BY event_date ASC, location ASC
@@ -305,6 +452,7 @@ def get_championship_standings(year: int, db_path: str = DB_PATH_DEFAULT) -> Dic
             (year_prefix,),
         ).fetchall()
 
+        events = [event for event in events if not is_finale(event["source_file"])]
         standings: Dict[str, Dict] = {}
         for event in events:
             rows = conn.execute(
@@ -499,13 +647,17 @@ def get_event_team_result(
         selected_team_row = None
         selected_position = None
         for fallback_pos, row in enumerate(teams, start=1):
-            if _canonical_team_name(row["team_name"]) != canonical_team:
+            row_team_name = (
+                split_finale_team_name(row["team_name"])[0]
+                if is_finale(event_row["source_file"]) else row["team_name"]
+            )
+            if _canonical_team_name(row_team_name) != canonical_team:
                 continue
 
             rank = row["team_rank"] if row["team_rank"] is not None else fallback_pos
             candidate = {
                 "id": row["id"],
-                "team_name": row["team_name"],
+                "team_name": row_team_name,
                 "canonical_team_name": canonical_team,
                 "rank": rank,
                 "total": row["total"] if row["total"] is not None else 0,
@@ -648,7 +800,10 @@ def get_event_team_result(
         },
     )
 
-    championship_points = CHAMPIONSHIP_POINTS_BY_POSITION.get(selected_position or 0, 0)
+    championship_points = (
+        0 if is_finale(event_row["source_file"])
+        else CHAMPIONSHIP_POINTS_BY_POSITION.get(selected_position or 0, 0)
+    )
 
     return {
         "event": dict(event_row),
@@ -761,6 +916,7 @@ def get_team_season_results(team_name: str, year: int, db_path: str = DB_PATH_DE
                 e.id AS event_id,
                 e.event_date,
                 e.location,
+                e.source_file,
                 t.id AS team_id,
                 t.team_name,
                 t.team_rank,
@@ -777,7 +933,11 @@ def get_team_season_results(team_name: str, year: int, db_path: str = DB_PATH_DE
         # If aliases appear twice in one event, keep the better rank/score row.
         results_by_event: Dict[int, Dict] = {}
         for row in all_rows:
-            if _canonical_team_name(row["team_name"]) != canonical_team:
+            row_team_name = (
+                split_finale_team_name(row["team_name"])[0]
+                if is_finale(row["source_file"]) else row["team_name"]
+            )
+            if _canonical_team_name(row_team_name) != canonical_team:
                 continue
 
             event_id = row["event_id"]
@@ -827,6 +987,7 @@ def get_team_season_results(team_name: str, year: int, db_path: str = DB_PATH_DE
             "team_name": canonical_team,
             "year": year,
             "events": events_data,
+            "finale_podium": get_finale_podium(canonical_team, db_path),
         }
 
 
@@ -3398,7 +3559,7 @@ def get_standing_progress_report(
     with _connect(db_path) as conn:
         events = conn.execute(
             """
-            SELECT id, event_date, location
+            SELECT id, event_date, location, source_file
             FROM quiz_events
             WHERE event_date LIKE ?
             ORDER BY event_date ASC, location ASC
@@ -3406,6 +3567,7 @@ def get_standing_progress_report(
             (year_prefix,),
         ).fetchall()
 
+        events = [event for event in events if not is_finale(event["source_file"])]
         if not events:
             return {
                 "year": year,

@@ -75,6 +75,7 @@ REPORT_TYPES = [
     "result",
     "Event Result Team",
     "standings",
+    "finale",
     "standing-progress",
     "leaders",
     "team",
@@ -195,6 +196,8 @@ def run_report(report: str, p: Params) -> dict:
             "data": db_report.get_championship_standings(year, db),
             "text": _capture(db_report.print_championship_standings, year, db),
         }
+    if report == "finale":
+        return {"data": db_report.get_finale_results(year, db), "text": None}
     if report == "standing-progress":
         # The print variant renders a PDF as a side effect, so no text output here.
         return {"data": db_report.get_standing_progress_report(year, top, db), "text": None}
@@ -205,8 +208,13 @@ def run_report(report: str, p: Params) -> dict:
         }
     if report == "team":
         team = p.team()
+        data = db_report.get_team_season_results(team, year, db)
+        finale_stats = db_report.get_team_finale_stats(team, db)
+        data["finale_participations"] = finale_stats["participations"]
+        data["best_finale_placement"] = finale_stats["best"]
+        data["best_championship_placement"] = db_report.get_best_championship_placement(team, db)
         return {
-            "data": db_report.get_team_season_results(team, year, db),
+            "data": data,
             "text": _capture(db_report.print_team_season_results, team, year, db),
         }
     if report == "averages":
@@ -598,9 +606,7 @@ class Handler(BaseHTTPRequestHandler):
             if route == "meta":
                 return self._json(self._meta())
             if route == "teams":
-                standings = db_report.get_championship_standings(p.year(), current_db()).get("standings", [])
-                names = sorted({str(r.get("team_name", "")).strip() for r in standings} - {""}, key=str.casefold)
-                return self._json({"teams": names})
+                return self._json({"teams": db_report.get_year_team_names(p.year(), current_db())})
             if route == "report":
                 report = p.str("type")
                 if report not in REPORT_TYPES:

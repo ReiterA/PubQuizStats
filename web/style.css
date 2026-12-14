@@ -76,6 +76,7 @@ h1, h2, h3 { margin: 0; }
   color: var(--text); font: inherit; text-align: left; cursor: pointer;
 }
 .nav-item:hover { background: var(--surface-2); }
+.nav-item:disabled { opacity: .45; cursor: not-allowed; background: transparent; }
 .nav-item.active { background: var(--primary-soft); color: var(--primary); font-weight: 600; }
 .nav-item .ico { width: 20px; text-align: center; }
 .sidebar-footer { margin-top: auto; padding-top: 16px; }
@@ -143,7 +144,7 @@ input[type="number"] { width: 90px; min-width: 0; }
 .kpis { grid-column: span 12; display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 14px; }
 .kpi { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px 18px; box-shadow: var(--shadow); }
 .kpi .label { font-size: 12px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .05em; }
-.kpi .value { font-size: 26px; font-weight: 700; margin-top: 4px; letter-spacing: -0.02em; }
+.kpi .value { font-size: 26px; font-weight: 700; margin-top: 4px; letter-spacing: -0.02em; overflow-wrap: anywhere; }
 .kpi .sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
 
 .chart-wrap { position: relative; width: 100%; }
